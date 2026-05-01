@@ -1,0 +1,13 @@
+node_modules
+dist
+.vscode
+backups
+.env
+.env.*
+!.env.example
+logs
+data
+HTML1
+*.pid
+.trae
+.claude/settings.local.json
