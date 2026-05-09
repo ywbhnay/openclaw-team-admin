@@ -23,6 +23,8 @@ import { useWebSocketStore } from '@/stores/websocket'
 import { useHermesConnectionStore } from '@/stores/hermes/connection'
 import { useNodesStore } from '@/stores/nodes'
 import { formatRelativeTime } from '@/utils/format'
+import { normalizeSessionsUsageResult, mergeUsageResults } from '@/api/usage-normalizer'
+import { internalApi } from '@/api/internal-api'
 import type {
   CostUsageSummary,
   CronJob,
@@ -59,6 +61,9 @@ const stats = ref({
 
 const sessionsUsageResult = ref<SessionsUsageResult | null>(null)
 const usageCostSummary = ref<CostUsageSummary | null>(null)
+
+// Per-node usage totals for instance list table
+const nodeUsageTotals = ref<Map<string, number>>(new Map())
 
 let cleanupStateChange: (() => void) | null = null
 let retryAfterFirstConnect = false
@@ -191,7 +196,7 @@ const topToolMax = computed(() =>
 )
 
 onMounted(async () => {
-  nodesStore.startPolling()
+  await nodesStore.startPolling()
   applyRangePreset('7d', false)
   if (isHermes.value) {
     if (!hermesConnStore.hermesConnected) {
@@ -288,51 +293,205 @@ async function refreshDashboard() {
         sessionsUsageResult.value = null
       }
     } else {
-      const [sessionsRes, cronsRes, modelsRes, skillsRes, configRes, usageRes, usageCostRes] = await Promise.allSettled([
-        wsStore.rpc.listSessions(),
-        wsStore.rpc.listCrons(),
-        wsStore.rpc.listModels(),
-        wsStore.rpc.listSkills(),
-        wsStore.rpc.getConfig(),
-        wsStore.rpc.getSessionsUsage({
-          startDate: usageStartDate.value,
-          endDate: usageEndDate.value,
-          limit: 1000,
-        }),
-        wsStore.rpc.getUsageCost({
-          startDate: usageStartDate.value,
-          endDate: usageEndDate.value,
-        }),
-      ])
+      // Multi-node aggregation: query all connected nodes, skip the main gateway.
+      const connectedNodes = nodesStore.nodes.filter((n: any) => n.connected)
+      console.log('[Dashboard] connectedNodes:', connectedNodes.length, 'total nodes:', nodesStore.nodes.length, 'nodes:', JSON.stringify(nodesStore.nodes.map((n: any) => ({ id: n.id, name: n.name, connected: n.connected, status: n.status }))));
 
-      const sessionList = sessionsRes.status === 'fulfilled' ? sessionsRes.value : []
-      const cronList = cronsRes.status === 'fulfilled' ? cronsRes.value : []
-      const modelList = modelsRes.status === 'fulfilled' ? modelsRes.value : []
-      const skillList = skillsRes.status === 'fulfilled' ? skillsRes.value : []
-      const config = configRes.status === 'fulfilled' ? configRes.value : null
-      stats.value = {
-        sessionCount: sessionList.length,
-        cronCount: cronList.filter((job: CronJob) => job.enabled).length,
-        modelCount: resolveConfiguredModelCount(config, modelList),
-        installedSkills: skillList.filter((s: Skill) => s.installed).length,
-      }
-
-      if (usageRes.status === 'fulfilled') {
-        sessionsUsageResult.value = usageRes.value
-      } else {
+      if (connectedNodes.length === 0) {
+        // No connected nodes — reset to zeros
+        stats.value = { sessionCount: 0, cronCount: 0, modelCount: 0, installedSkills: 0 }
         sessionsUsageResult.value = null
-        usageError.value = usageRes.reason instanceof Error ? usageRes.reason.message : String(usageRes.reason)
-      }
-
-      if (usageCostRes.status === 'fulfilled') {
-        usageCostSummary.value = usageCostRes.value
-      } else {
         usageCostSummary.value = null
-        if (!usageError.value) {
-          usageError.value = usageCostRes.reason instanceof Error
-            ? usageCostRes.reason.message
-            : String(usageCostRes.reason)
+        nodeUsageTotals.value = new Map()
+      } else {
+        // Fetch data from each connected node in parallel
+        const nodeResults = await Promise.allSettled(
+          connectedNodes.map(async (node: any) => {
+            const [usageRes, costRes, sessionsRes, cronRes, skillsRes, configRes, modelsRes] = await Promise.allSettled([
+              internalApi.dispatch(node.id, 'sessions.usage', {
+                startDate: usageStartDate.value,
+                endDate: usageEndDate.value,
+                limit: 10000,
+              }),
+              internalApi.dispatch(node.id, 'usage.cost', {}),
+              internalApi.dispatch(node.id, 'sessions.list', {}),
+              internalApi.dispatch(node.id, 'cron.list', {}),
+              internalApi.dispatch(node.id, 'skills.status', {}),
+              internalApi.dispatch(node.id, 'config.get', {}),
+              internalApi.dispatch(node.id, 'models.list', {}),
+            ])
+
+            return {
+              nodeId: node.id,
+              usage: usageRes.status === 'fulfilled' ? usageRes.value : null,
+              cost: costRes.status === 'fulfilled' ? costRes.value : null,
+              sessions: sessionsRes.status === 'fulfilled' ? sessionsRes.value : null,
+              cron: cronRes.status === 'fulfilled' ? cronRes.value : null,
+              skills: skillsRes.status === 'fulfilled' ? skillsRes.value : null,
+              config: configRes.status === 'fulfilled' ? configRes.value : null,
+              models: modelsRes.status === 'fulfilled' ? modelsRes.value : null,
+            }
+          })
+        )
+
+        // Aggregate stats
+        let totalSessions = 0
+        let totalCrons = 0
+        let totalSkills = 0
+        const allModelRefs = new Set<string>()
+        const usageResults: SessionsUsageResult[] = []
+        const perNodeTokens = new Map<string, number>()
+
+        for (const result of nodeResults) {
+          if (result.status !== 'fulfilled') continue
+          const nodeData = result.value
+
+          // Usage from sessions.usage: normalize for detailed breakdown (messages, tools, byModel, etc.)
+          if (nodeData.usage?.data) {
+            try {
+              const normalized = normalizeSessionsUsageResult(nodeData.usage.data)
+              usageResults.push(normalized)
+            } catch {
+              // Skip this node's usage data if normalization fails
+            }
+          }
+
+          // Usage from usage.cost: full aggregate without pagination limits
+          // This gives us the complete token count for the date range
+          if (nodeData.cost?.data?.daily) {
+            const costDaily = nodeData.cost.data.daily
+            let nodeTotalTokens = 0
+            for (const day of costDaily) {
+              nodeTotalTokens += day.totalTokens || 0
+            }
+            perNodeTokens.set(nodeData.nodeId, nodeTotalTokens)
+          }
+
+          // Sessions count: sessions.list returns { sessions: [...], count: N }
+          const sessionsPayload = nodeData.sessions
+          let sessionsCount = 0
+          if (sessionsPayload) {
+            const sessionList = extractList(sessionsPayload, ['sessions', 'items', 'list', 'data'])
+            sessionsCount = sessionList.length
+          }
+          totalSessions += sessionsCount
+
+          // Cron count (enabled only)
+          const cronList = extractList(nodeData.cron, ['cron', 'items', 'jobs', 'list', 'data'])
+          totalCrons += cronList.filter((job: any) => job.enabled).length
+
+          // Skills: skills.status returns { skills: [...] }, filter by source !== 'openclaw-bundled'
+          const skillsPayload = nodeData.skills
+          let installedCount = 0
+          if (skillsPayload) {
+            console.log('[Dashboard] node', nodeData.nodeId, 'skills payload keys:', Object.keys(skillsPayload));
+            const skillsList = extractList(skillsPayload, ['skills', 'items', 'list', 'data'])
+            console.log('[Dashboard] node', nodeData.nodeId, 'skillsList length:', skillsList.length, 'first item source:', (skillsList[0] as any)?.source);
+            installedCount = skillsList.filter((s: any) => s.source !== 'openclaw-bundled').length
+            console.log('[Dashboard] node', nodeData.nodeId, 'installedCount:', installedCount);
+          }
+          totalSkills += installedCount
+
+          // Model refs: union across nodes
+          if (nodeData.config?.data) {
+            collectConfiguredModelRefs(nodeData.config.data, allModelRefs)
+          }
+          if (nodeData.models?.data) {
+            const modelList = extractModelList(nodeData.models.data)
+            for (const m of modelList) {
+              if (m.id) allModelRefs.add(m.id)
+            }
+          }
         }
+
+        // Merge usage results from all nodes
+        let mergedUsage = mergeUsageResults(usageResults)
+
+        // Augment with usage.cost data for complete token totals
+        // usage.cost has the full historical aggregate without session scan limits
+        // BUT usage.cost only has tokens/cost — no messages/toolCalls/errors
+        // So we merge: use cost for tokens, keep sessions.usage for everything else
+        const costTokensByDate: Map<string, { tokens: number; cost: number }> = new Map()
+        for (const result of nodeResults) {
+          if (result.status !== 'fulfilled') continue
+          const costData = result.value.cost?.data
+          if (costData?.daily) {
+            for (const day of costData.daily) {
+              const existing = costTokensByDate.get(day.date) || { tokens: 0, cost: 0 }
+              existing.tokens += day.totalTokens || 0
+              existing.cost += day.totalCost || 0
+              costTokensByDate.set(day.date, existing)
+            }
+          }
+        }
+
+        // Patch the merged usage: override tokens from cost data, keep messages/toolCalls from sessions.usage
+        if (costTokensByDate.size > 0 && mergedUsage) {
+          const patchedDaily: SessionsUsageResult['aggregates']['daily'] = []
+
+          // First, include all dates from sessions.usage (preserve messages/toolCalls/errors)
+          const existingByDate = new Map<string, SessionsUsageResult['aggregates']['daily'][number]>()
+          for (const day of (mergedUsage.aggregates.daily || [])) {
+            existingByDate.set(day.date, { ...day })
+          }
+
+          // Build merged daily array: all dates from either source
+          const allDates = new Set([...existingByDate.keys(), ...costTokensByDate.keys()])
+          for (const date of allDates) {
+            const existing = existingByDate.get(date)
+            const cost = costTokensByDate.get(date)
+            patchedDaily.push({
+              date,
+              tokens: cost?.tokens ?? existing?.tokens ?? 0,
+              cost: cost?.cost ?? existing?.cost ?? 0,
+              messages: existing?.messages ?? 0,
+              toolCalls: existing?.toolCalls ?? 0,
+              errors: existing?.errors ?? 0,
+            })
+          }
+
+          patchedDaily.sort((a, b) => a.date.localeCompare(b.date))
+          mergedUsage.aggregates.daily = patchedDaily
+
+          // Update totals: tokens from cost, messages/toolCalls from sessions.usage
+          let grandTokens = 0
+          for (const d of patchedDaily) grandTokens += d.tokens
+          mergedUsage.totals.totalTokens = grandTokens
+
+          // Adjust input/output proportionally based on sessions.usage ratios
+          const sessTotals = usageResults.reduce((acc, u) => ({
+            input: acc.input + (u.totals.input || 0),
+            output: acc.output + (u.totals.output || 0),
+            cacheRead: acc.cacheRead + (u.totals.cacheRead || 0),
+            cacheWrite: acc.cacheWrite + (u.totals.cacheWrite || 0),
+          }), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })
+          const sessSum = sessTotals.input + sessTotals.output + sessTotals.cacheRead + sessTotals.cacheWrite
+          if (sessSum > 0) {
+            mergedUsage.totals.input = Math.round(grandTokens * sessTotals.input / sessSum)
+            mergedUsage.totals.output = Math.round(grandTokens * sessTotals.output / sessSum)
+            mergedUsage.totals.cacheRead = Math.round(grandTokens * sessTotals.cacheRead / sessSum)
+            mergedUsage.totals.cacheWrite = Math.round(grandTokens * sessTotals.cacheWrite / sessSum)
+          }
+        }
+
+        stats.value = {
+          sessionCount: totalSessions,
+          cronCount: totalCrons,
+          modelCount: allModelRefs.size || 0,
+          installedSkills: totalSkills,
+        }
+        console.log('[Dashboard] stats.value:', JSON.stringify(stats.value));
+
+        if (mergedUsage) {
+          sessionsUsageResult.value = mergedUsage
+        } else {
+          sessionsUsageResult.value = null
+          if (usageResults.length === 0) {
+            usageError.value = 'No usage data available from connected nodes'
+          }
+        }
+        usageCostSummary.value = null
+        nodeUsageTotals.value = perNodeTokens
       }
     }
 
@@ -380,6 +539,37 @@ function toRecord(value: unknown): Record<string, unknown> | null {
     return value as Record<string, unknown>
   }
   return null
+}
+
+function extractList(payload: unknown, keys: string[]): unknown[] {
+  if (Array.isArray(payload)) return payload
+  const row = toRecord(payload)
+  if (!row) return []
+  for (const key of keys) {
+    const candidate = row[key]
+    if (Array.isArray(candidate)) return candidate
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      // Check nested object with the same keys
+      const inner = toRecord(candidate)
+      if (inner) {
+        if (Array.isArray(inner.items)) return inner.items
+        // Also try the original keys on the nested object
+        for (const k of keys) {
+          const nested = inner[k]
+          if (Array.isArray(nested)) return nested
+        }
+      }
+    }
+  }
+  return []
+}
+
+function extractModelList(raw: unknown): ModelInfo[] {
+  if (Array.isArray(raw)) return raw as ModelInfo[]
+  const row = toRecord(raw)
+  if (!row) return []
+  if (Array.isArray(row.models)) return row.models as ModelInfo[]
+  return []
 }
 
 function splitModelRef(value: string): { providerId: string; modelId: string } | null {
@@ -551,10 +741,10 @@ const adapterInstances = computed<InstanceInfo[]>(() =>
     ipAddress: extractHostFromUrl(n.ws_url),
     uptime: formatNodeUptime(n.connectedSince || n.connectingSince),
     sessions: n.sessionCount,
-    tasks: 0,
+    tasks: n.taskCount,
     models: n.agentCount,
     skills: n.pluginCount,
-    tokens: '0',
+    tokens: formatCompactNumber(nodeUsageTotals.value.get(n.id) ?? 0),
     connected: n.connected,
   }))
 )

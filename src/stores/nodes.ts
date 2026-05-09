@@ -18,6 +18,7 @@ export interface NodeMetrics {
   pluginCount: number
   channelCount: number
   agentCount: number
+  taskCount: number
 }
 
 export const useNodesStore = defineStore('nodes', () => {
@@ -43,6 +44,7 @@ export const useNodesStore = defineStore('nodes', () => {
       pluginCount: n.pluginCount || 0,
       channelCount: n.channelCount || 0,
       agentCount: n.agentCount || 0,
+      taskCount: n.taskCount || 0,
     }
   }
 
@@ -50,13 +52,17 @@ export const useNodesStore = defineStore('nodes', () => {
     error.value = null
     try {
       const res = await internalApi.listNodesMetrics()
+      console.log('[nodesStore] fetchNodes result:', JSON.stringify(res).slice(0, 200))
       if (res.success) {
         nodes.value = (res.data || []).map(mapNode)
+        console.log('[nodesStore] nodes set:', nodes.value.length)
       } else {
         error.value = res.error || 'Failed to fetch nodes'
+        console.error('[nodesStore] !res.success:', res.error)
       }
     } catch (e: any) {
       error.value = e.message
+      console.error('[nodesStore] fetchNodes error:', e.message)
     } finally {
       loading.value = false
     }
@@ -64,10 +70,11 @@ export const useNodesStore = defineStore('nodes', () => {
 
   function startPolling(intervalMs = 5000) {
     stopPolling()
-    fetchNodes()
+    const initial = fetchNodes()
     pollTimer.value = setInterval(() => {
       fetchNodes()
     }, intervalMs)
+    return initial
   }
 
   function stopPolling() {

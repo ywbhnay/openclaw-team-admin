@@ -269,8 +269,9 @@ export class OpenClawGateway extends EventEmitter {
         if (frame.event === 'connect.challenge') {
           this.debug('Received connect.challenge, nonce:', frame.payload?.nonce?.substring(0, 16) + '...')
           this.nonce = frame.payload?.nonce
-          if (this.nonce && !this.connectSent) {
+          if (this.nonce) {
             this.debug('Sending connect frame after challenge')
+            this.connectSent = false
             this.sendConnect()
           }
         } else {

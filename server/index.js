@@ -175,13 +175,13 @@ internalRouter.post('/nodes', (req, res) => {
     res.status(503).json({ error: 'ConnectionManager not initialized' })
     return
   }
-  const { id, name, ws_url, auth_token, auth_password, tags } = req.body
+  const { id, name, ws_url, auth_token, auth_password, disable_device_pairing, tags } = req.body
   if (!id || !name || !ws_url) {
     res.status(400).json({ error: 'id, name, and ws_url are required' })
     return
   }
   try {
-    connectionManager.addNode({ id, name, ws_url, auth_token, auth_password, tags: tags || [] })
+    connectionManager.addNode({ id, name, ws_url, auth_token, auth_password, disable_device_pairing: !!disable_device_pairing, tags: tags || [] })
     res.status(201).json({ success: true })
   } catch (e) {
     res.status(409).json({ error: e.message })
@@ -234,21 +234,36 @@ internalRouter.get('/nodes/metrics', async (req, res) => {
   try {
     const nodes = connectionManager.getAllStatus()
     const metrics = await Promise.all(nodes.map(async (node) => {
+      const base = { ...node, sessionCount: 0, pluginCount: 0, channelCount: 0, agentCount: 0, taskCount: 0 }
+
+      if (!node.connected) return base
+
       try {
-        const health = await connectionManager.callRPC(node.nodeId, 'health', {}, { timeout: 10000 })
-        const data = health?.payload || health
-        const agents = data?.agents || data?.result?.agents || []
-        const totalSessions = agents.reduce((sum, a) => sum + ((a.sessions?.count) || 0), 0)
-        return {
-          ...node,
-          sessionCount: totalSessions || (data?.sessions?.count) || 0,
-          pluginCount: (data?.plugins?.loaded || []).length,
-          channelCount: Object.keys(data?.channels || {}).length,
-          agentCount: agents.length,
+        const [health, crons] = await Promise.allSettled([
+          connectionManager.callRPC(node.nodeId, 'health', {}, { timeout: 10000 }),
+          connectionManager.callRPC(node.nodeId, 'cron.list', {}, { timeout: 10000 }),
+        ])
+
+        if (health.status === 'fulfilled') {
+          const data = health.value?.payload || health.value
+          const agents = data?.agents || data?.result?.agents || []
+          base.sessionCount = agents.reduce((sum, a) => sum + ((a.sessions?.count) || 0), 0) || (data?.sessions?.count) || 0
+          base.pluginCount = (data?.plugins?.loaded || []).length
+          base.channelCount = Object.keys(data?.channels || {}).length
+          base.agentCount = agents.length
+        }
+
+        if (crons.status === 'fulfilled') {
+          const raw = crons.value
+          const data = raw?.payload || raw
+          const cronList = Array.isArray(data) ? data : (data?.jobs || data?.data || [])
+          base.taskCount = Array.isArray(cronList) ? cronList.length : (data?.total || 0)
         }
       } catch {
-        return { ...node, sessionCount: 0, pluginCount: 0, channelCount: 0, agentCount: 0 }
+        // keep defaults
       }
+
+      return base
     }))
     res.json({ success: true, data: metrics })
   } catch (e) {

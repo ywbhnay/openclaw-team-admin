@@ -18,17 +18,17 @@ const message = useMessage()
 const { t } = useI18n()
 
 const showFormModal = ref(false)
-const editingNode = ref(null)
-const formData = ref({ name: '', ws_url: '', auth_token: '', auth_password: '', tags: [] })
+const editingNode = ref<null | { id: string; name: string; ws_url: string; tags?: string[] }>(null)
+const formData = ref<{ name: string; ws_url: string; auth_token: string; auth_password: string; tags: string[] }>({ name: '', ws_url: '', auth_token: '', auth_password: '', tags: [] })
 const submitting = ref(false)
 
 // Elapsed time tracking for connecting nodes
-const elapsed = ref({})
-let elapsedTimer = null
+const elapsed = ref<Record<string, number>>({})
+let elapsedTimer: ReturnType<typeof setInterval> | null = null
 
 function updateElapsed() {
   const now = Date.now()
-  const next = {}
+  const next: Record<string, number> = {}
   for (const node of nodesStore.nodes) {
     if (node.status === 'connecting' && node.connectingSince) {
       next[node.id] = Math.max(0, Math.floor((now - node.connectingSince) / 1000))
@@ -54,7 +54,7 @@ function openAddForm() {
   showFormModal.value = true
 }
 
-function openEditForm(node) {
+function openEditForm(node: { id: string; name: string; ws_url: string; tags?: string[] }) {
   editingNode.value = node
   formData.value = {
     name: node.name || '',
@@ -74,7 +74,7 @@ async function submitForm() {
   submitting.value = true
   try {
     if (editingNode.value) {
-      const updates = { ...formData.value }
+      const updates: Record<string, unknown> = { ...formData.value }
       if (!updates.auth_token) delete updates.auth_token
       if (!updates.auth_password) delete updates.auth_password
       await nodesStore.updateNode(editingNode.value.id, updates)
@@ -85,36 +85,36 @@ async function submitForm() {
       message.success(t('pages.nodes.nodeAdded'))
     }
     showFormModal.value = false
-  } catch (e) {
-    message.error(e.message || t('pages.nodes.operationFailed'))
+  } catch (e: unknown) {
+    message.error((e as Error).message || t('pages.nodes.operationFailed'))
   } finally {
     submitting.value = false
   }
 }
 
-async function confirmDelete(node) {
+async function confirmDelete(node: { id: string }) {
   try {
     await nodesStore.deleteNode(node.id)
     message.success(t('pages.nodes.nodeDeleted'))
-  } catch (e) {
-    message.error(e.message || t('pages.nodes.deleteFailed'))
+  } catch (e: unknown) {
+    message.error((e as Error).message || t('pages.nodes.deleteFailed'))
   }
 }
 
-function statusType(status) {
+function statusType(status: string) {
   if (status === 'connected' || status === 'online') return 'success'
   if (status === 'connecting') return 'warning'
   return 'default'
 }
 
-function statusIcon(status) {
+function statusIcon(status: string) {
   if (status === 'connected' || status === 'online') return CheckmarkCircleOutline
   if (status === 'connecting') return PulseOutline
   return AlertCircleOutline
 }
 
-function statusLabel(status) {
-  const map = {
+function statusLabel(status: string) {
+  const map: Record<string, string> = {
     connected: 'pages.nodes.statusOnline',
     online: 'pages.nodes.statusOnline',
     connecting: 'pages.nodes.statusConnecting',
@@ -125,7 +125,7 @@ function statusLabel(status) {
   return t(map[status] || status)
 }
 
-function formatElapsed(seconds) {
+function formatElapsed(seconds: number) {
   if (!seconds || seconds < 0) return ''
   if (seconds < 60) return `${seconds}s`
   const m = Math.floor(seconds / 60)
@@ -133,7 +133,7 @@ function formatElapsed(seconds) {
   return `${m}m ${s}s`
 }
 
-function reconnectLabel(node) {
+function reconnectLabel(node: { reconnectAttempts: number }) {
   if (node.reconnectAttempts > 0) {
     return t('pages.nodes.reconnectAttempts', { count: node.reconnectAttempts })
   }
@@ -212,7 +212,7 @@ function reconnectLabel(node) {
                 >
                   <NSpin :size="14" />
                   <NText depth="3" style="font-size: 13px;">
-                    {{ t('pages.nodes.connectingWaiting') }} {{ formatElapsed(elapsed[node.id]) }}{{ reconnectLabel(node) }}
+                    {{ t('pages.nodes.connectingWaiting') }} {{ formatElapsed(elapsed[node.id] ?? 0) }}{{ reconnectLabel(node) }}
                   </NText>
                 </div>
 

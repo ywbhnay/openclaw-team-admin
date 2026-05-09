@@ -43,7 +43,7 @@ function handleLogout() {
   if (isHermes.value) {
     connStore.disconnect()
   } else {
-    wsStore.disconnect('manual')
+    wsStore.disconnect()
   }
   authStore.logout()
   router.push({ name: 'Login' })

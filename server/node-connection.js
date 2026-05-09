@@ -23,6 +23,7 @@ export class NodeConnection extends EventEmitter {
     this.reconnectTimer = null
     this.heartbeatTimer = null
     this.deviceIdentity = null
+    this.devicePairingFailed = false
     this.reconnectAttempts = 0
     this.connectingSince = null
     this._shutdown = false
@@ -40,9 +41,15 @@ export class NodeConnection extends EventEmitter {
       this.ws = null
     }
 
+    // devicePairingFailed 不在每次连接时重置，只在连接成功后才重置（见 handleConnectResponse）。
+    // 这样 fallback 到纯 token 模式后，重连会保持该模式，不会循环回退。
     const url = this.config.ws_url
     const authParam = this.config.auth_token || this.config.auth_password || ''
     const wsUrl = authParam ? `${url}?auth=${authParam}` : url
+
+    // 调试探针：验证解密后的 token 是否正确
+    const maskedToken = authParam ? authParam.slice(0, 3) + '***' + authParam.slice(-3) : '(empty)'
+    console.log(`[NodeConn:${this.nodeId}] 尝试连接 URL=${url}, 解密后的 Token=${maskedToken}`)
 
     this.debug('Connecting to:', url)
 
@@ -90,6 +97,15 @@ export class NodeConnection extends EventEmitter {
 
     const connectParams = await this.buildConnectParams()
 
+    // 强制净化：password 模式下确保 auth 中不存在 token 字段
+    if (connectParams.auth && connectParams.auth.password) {
+      delete connectParams.auth.token
+    }
+
+    console.log(`[NodeConn:${this.nodeId}] 发送的 Auth Payload:`, JSON.stringify(connectParams.auth))
+    console.log(`[NodeConn:${this.nodeId}] 发送的 Auth 对象键:`, Object.keys(connectParams.auth), '| has device:', !!connectParams.device)
+    console.log(`[NodeConn:${this.nodeId}] 发送的 Scopes:`, connectParams.scopes)
+
     const frame = {
       type: 'req',
       id: this.connectId,
@@ -101,6 +117,15 @@ export class NodeConnection extends EventEmitter {
   }
 
   async buildConnectParams() {
+    // 动态构建 auth 对象：只发送实际使用的认证字段，
+    // 避免同时携带 token 和 password 导致 Gateway 鉴权路由混乱。
+    const authObj = {}
+    if (this.config.auth_password) {
+      authObj.password = this.config.auth_password
+    } else if (this.config.auth_token) {
+      authObj.token = this.config.auth_token
+    }
+
     const params = {
       minProtocol: 3,
       maxProtocol: 3,
@@ -116,20 +141,15 @@ export class NodeConnection extends EventEmitter {
       caps: ['tool-events'],
       commands: [],
       permissions: {},
-      auth: {
-        token: this.config.auth_token || '',
-        password: this.config.auth_password || '',
-      },
+      auth: authObj,
       locale: 'zh-CN',
       userAgent: `OpenClaw-Team-Admin/${APP_VERSION}`,
     }
 
-    // Only include device identity when we have a nonce (challenge-response).
-    // Sending a signed device identity on the first connect triggers NOT_PAIRED
-    // instead of a challenge. Without device identity, the gateway challenges us,
-    // then we re-send with signed nonce for auto-approval.
-    console.log(`[NodeConn:${this.nodeId}] buildConnectParams: nonce=${this.nonce ? 'SET' : 'NULL'}, hasDeviceIdentity=${!!this.deviceIdentity}`)
-    if (this.nonce) {
+    // 设备签名：始终发送 Ed25519 设备签名，收到 challenge 后发送 v2（含 nonce）
+    const skipDevice = this.config.disable_device_pairing
+    console.log(`[NodeConn:${this.nodeId}] buildConnectParams: nonce=${this.nonce ? 'SET' : 'NULL'}, skipDevice=${skipDevice}, disableDevicePairing=${!!this.config.disable_device_pairing}`)
+    if (!skipDevice) {
       try {
         if (!this.deviceIdentity) {
           this.deviceIdentity = this.generateDeviceIdentity()
@@ -143,8 +163,8 @@ export class NodeConnection extends EventEmitter {
           role: params.role,
           scopes: params.scopes,
           signedAtMs,
-          token: params.auth.token ?? null,
-          nonce: this.nonce,
+          token: params.auth.token ?? null, // 仅 token 模式包含值；password 模式下签名的 token 字段为空
+          nonce: this.nonce || null,
         })
 
         const signature = this.signDevicePayload(
@@ -157,7 +177,7 @@ export class NodeConnection extends EventEmitter {
           publicKey: this.deviceIdentity.publicKey,
           signature,
           signedAt: signedAtMs,
-          nonce: this.nonce,
+          ...(this.nonce ? { nonce: this.nonce } : {}),
         }
       } catch (e) {
         console.error(`[NodeConn:${this.nodeId}] Device identity signing failed:`, e.message)
@@ -262,12 +282,16 @@ export class NodeConnection extends EventEmitter {
   handleMessage(data) {
     try {
       const frame = JSON.parse(data.toString())
+      this.debug('Received frame:', frame.type, frame.event || '-', frame.id, frame.ok)
 
       if (frame.type === 'event') {
         if (frame.event === 'connect.challenge') {
           this.nonce = frame.payload?.nonce
-          console.log(`[NodeConn:${this.nodeId}] Received connect.challenge nonce:`, this.nonce)
-          if (this.nonce) {
+          this.debug('Received connect.challenge nonce:', this.nonce, 'devicePairingFailed=', this.devicePairingFailed)
+          // 只有非纯 token 模式且 nonce 存在时，才发送 v2（带 nonce + device 签名）
+          // 纯 token 模式（disable_device_pairing=true 或 devicePairingFailed=true）
+          // 不响应 challenge，等待服务端处理第一帧
+          if (this.nonce && !this.devicePairingFailed && !this.config.disable_device_pairing) {
             this.connectSent = false
             this.sendConnect()
           }
@@ -300,17 +324,41 @@ export class NodeConnection extends EventEmitter {
   }
 
   handleConnectResponse(frame) {
+    const payloadStr = frame.payload ? JSON.stringify(frame.payload).substring(0, 10000) : '(no payload)'
+    console.log(`[NodeConn:${this.nodeId}] Connect response ok=${frame.ok}, error=${frame.error ? JSON.stringify(frame.error) : 'none'}, payload:`, payloadStr)
     this.connectId = null
 
     if (frame.ok) {
       this.isConnected = true
       this.reconnectAttempts = 0
       this.connectingSince = null
+      this.devicePairingFailed = false  // 连接成功后重置，下次断开重连时可重新尝试设备配对
       this.emit('stateChange', 'connected')
       this.emit('connected', frame.payload)
       this.startHeartbeat()
     } else {
       const error = frame.error?.message || 'Connection failed'
+      const isPairingError = /pair|not.?approved|NOT_PAIRED|token.?mismatch|unauthorized/i.test(error)
+
+      if (isPairingError && !this.devicePairingFailed) {
+        // 设备未配对 → 断开连接，不 fallback 到 token 模式！
+        // 让设备签名留在网关的 pending 队列中等待审批。
+        this.devicePairingFailed = true
+        const gatewayHost = this.config.ws_url?.replace(/^ws:\/\/|:\d+\/?$/g, '') || 'unknown'
+        console.error(`[NodeConn:${this.nodeId}] PAIRING REQUIRED: Gateway rejected device pairing.`)
+        console.error(`[NodeConn:${this.nodeId}] Device ID: ${this.deviceIdentity?.deviceId || 'unknown'}`)
+        console.error(`[NodeConn:${this.nodeId}] Gateway: http://${gatewayHost}:18789/`)
+        console.error(`[NodeConn:${this.nodeId}] Action: Approve this device on the gateway, then restart this service.`)
+        console.error(`[NodeConn:${this.nodeId}] Error: ${error}`)
+
+        // 不 fallback 到 token 模式，断开连接并停止重连
+        this.emit('error', new Error(error))
+        this.emit('stateChange', 'pairing_required')
+        this._shutdown = true // 阻止 scheduleReconnect
+        this.ws?.close()
+        return
+      }
+
       console.error(`[NodeConn:${this.nodeId}] Connect failed:`, error)
       this.emit('error', new Error(error))
       this.emit('stateChange', 'failed')

@@ -103,9 +103,9 @@ function onMouseMove(event: MouseEvent) {
   if (svgX < plotMinX || svgX > plotMaxX) { clear(); return }
 
   let nearestIndex = 0
-  let nearestDistance = Math.abs(points[0].x - svgX)
+  let nearestDistance = Math.abs(points[0]!.x - svgX)
   for (let i = 1; i < points.length; i += 1) {
-    const distance = Math.abs(points[i].x - svgX)
+    const distance = Math.abs(points[i]!.x - svgX)
     if (distance < nearestDistance) { nearestDistance = distance; nearestIndex = i }
   }
 

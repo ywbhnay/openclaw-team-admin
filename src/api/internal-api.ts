@@ -1,4 +1,4 @@
-async function hmacSha256(secret, data) {
+async function hmacSha256(secret: string, data: string): Promise<string> {
   if (!crypto.subtle) {
     return ''
   }
@@ -13,9 +13,9 @@ async function hmacSha256(secret, data) {
 
 const secret = import.meta.env.VITE_INTERNAL_API_SECRET || ''
 
-async function request(method, path, body) {
+async function request(method: string, path: string, body?: unknown): Promise<any> {
   const ts = Date.now()
-  const headers = { 'Content-Type': 'application/json' }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
 
   if (secret && crypto.subtle) {
     const sig = await hmacSha256(secret, String(ts) + (body ? JSON.stringify(body) : ''))
@@ -25,7 +25,7 @@ async function request(method, path, body) {
     }
   }
 
-  let res
+  let res: Response
   try {
     res = await fetch(`/api/internal${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined })
   } catch (e) {
@@ -51,9 +51,9 @@ async function request(method, path, body) {
 export const internalApi = {
   async listNodes() { return request('GET', '/nodes') },
   async listNodesMetrics() { return request('GET', '/nodes/metrics') },
-  async addNode(config) { return request('POST', '/nodes', config) },
-  async updateNode(id, updates) { return request('PUT', `/nodes/${id}`, updates) },
-  async deleteNode(id) { return request('DELETE', `/nodes/${id}`) },
-  async getNodeStatus(id) { return request('GET', `/nodes/${id}/status`) },
-  async dispatch(nodeId, method, params, options) { return request('POST', '/dispatch', { nodeId, method, params, options }) },
+  async addNode(config: unknown) { return request('POST', '/nodes', config) },
+  async updateNode(id: string, updates: unknown) { return request('PUT', `/nodes/${id}`, updates) },
+  async deleteNode(id: string) { return request('DELETE', `/nodes/${id}`) },
+  async getNodeStatus(id: string) { return request('GET', `/nodes/${id}/status`) },
+  async dispatch(nodeId: string, method: string, params?: unknown, options?: unknown) { return request('POST', '/dispatch', { nodeId, method, params, options }) },
 }

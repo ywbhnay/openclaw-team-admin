@@ -55,6 +55,9 @@ export class ConnectionManager extends EventEmitter {
     })
 
     conn.on('connected', (payload) => {
+      const scopes = payload?.auth?.scopes || payload?.scopes || []
+      const role = payload?.auth?.role || payload?.role || 'unknown'
+      console.log(`[ConnMgr] Node ${nodeId} connected. role=${role}, scopes=${JSON.stringify(scopes)}`)
       const entry = this.statusMap.get(nodeId) || {}
       entry.status = 'connected'
       entry.lastError = null
